@@ -2,7 +2,7 @@
 /* mijia360-free settings page. Talks to cgi-bin/api. The password never travels in clear:
    the page sends md5(user:mijia360-free:password) once when it is set, and a one-time proof to sign in. */
 
-const VERSION = '0.1.9';
+const VERSION = '1.0.0';
 // a page kept by the browser from an older version with this newer code: fetch the page again, once (13/12/2026)
 if (document.querySelector('meta[name="xf-v"]')?.content !== '?v=' + VERSION && location.search !== '?v=' + VERSION) location.replace('?v=' + VERSION);
 const REALM = 'mijia360-free';

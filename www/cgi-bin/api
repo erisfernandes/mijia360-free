@@ -112,7 +112,7 @@ state_json() {
   while read k v rest; do case $k in MemTotal:) mt=$v ;; MemFree:) mf=$v ;; Buffers:) mb=$v ;; Cached:) mc=$v ;; esac; done < /proc/meminfo
   mu=$(( ${mt:-0} - ${mf:-0} - ${mb:-0} - ${mc:-0} ))
   set -- x "$c_total" "$c_used"
-  printf '{"auth":true,"version":"0.1.9","user":"%s","name":"%s","video":%s,"ir":"%s","led":"%s","ip":"%s","ssid":"%s","signal":"%s","time":"%s","uptime":%s,"card_total":%s,"card_used":%s,"kernel":"%s","mem_total":%s,"mem_used":%s,"md_last":"%s","ssh_pass":%s,"model":"%s","stock":"%s","ptz":"%s","calib":%s,"cfg":{' \
+  printf '{"auth":true,"version":"1.0.0","user":"%s","name":"%s","video":%s,"ir":"%s","led":"%s","ip":"%s","ssid":"%s","signal":"%s","time":"%s","uptime":%s,"card_total":%s,"card_used":%s,"kernel":"%s","mem_total":%s,"mem_used":%s,"md_last":"%s","ssh_pass":%s,"model":"%s","stock":"%s","ptz":"%s","calib":%s,"cfg":{' \
     "$(je "$(get USER)")" "$(je "$(get HOSTNAME)")" $video "$(echo r daynight > /proc/isp328/command 2>/dev/null; grep -q NIGHT /proc/isp328/command 2>/dev/null && echo night || echo day)" "$( [ "$(cat /sys/class/leds/BLUE/brightness 2>/dev/null)" -gt 0 ] 2>/dev/null && echo blue || { [ "$(cat /sys/class/leds/RED/brightness 2>/dev/null)" -gt 0 ] 2>/dev/null && echo orange || echo off; } )" "$ip" "$(je "$ssid")" "${sig:-}" \
     "$(TZ=UTC0 date '+%Y-%m-%d %H:%M')" "${up:-0}" "${2:-0}" "${3:-0}" "$kern" "${mt:-0}" "$mu" "$(cat $RUN/md_last 2>/dev/null)" "$( [ -n "$(get SSH_HASH)" ] && echo true || echo false )" \
     "$model" "$stock" "$pos" false
