@@ -1,0 +1,298 @@
+#!/bin/sh
+# mijia360-free settings API (CGI for the busybox httpd). Answers JSON.
+# Every value is checked against a fixed pattern before it is written; nothing from the request reaches eval.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH   # boa gives CGI only /bin:/usr/bin; ifconfig and iwconfig live in /sbin
+XF=${XF:-$(cd "$(dirname "$0")/../.." && pwd)}
+CONF=$XF/config.txt
+RUN=/tmp/xf
+REALM=mijia360-free
+mkdir -p $RUN
+
+CR=$(printf '\r')
+get() { # the shell's own read: each sed, tr or head costs about 60 ms on this camera
+  [ -f "$CONF" ] || return 0
+  while IFS= read -r l || [ -n "$l" ]; do case $l in "$1="*) l=${l#*=}; printf '%s\n' "${l%"$CR"}"; return ;; esac; done < "$CONF"
+}
+put() { # put KEY VALUE (VALUE already validated)
+  # one writer at a time: two saves from the page at once both rewrote the file and one lost the other's keys
+  # (the time zone vanished, 13/12/2026). mkdir is atomic; a lock older than a stuck request is taken over.
+  n=0; until mkdir $RUN/conf.lock 2>/dev/null; do n=$((n + 1)); [ $n -ge 50 ] && break; usleep 100000 2>/dev/null || sleep 1; done
+  { grep -v "^$1=" "$CONF" 2>/dev/null; printf '%s=%s\n' "$1" "$2"; } > "$CONF.new.$$" && mv "$CONF.new.$$" "$CONF"
+  rmdir $RUN/conf.lock 2>/dev/null
+}
+# control characters out with sed: the camera's busybox tr reads '\000-\037' wrong and also deletes '-'
+je() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/[[:cntrl:]]//g' | tr -d '\n'; }
+rnd() { hexdump -n 16 -e '16/1 "%02x"' /dev/urandom; }
+md5() { printf '%s' "$1" | md5sum | cut -c1-32; }
+out() { # out STATUS JSON [extra headers]
+  printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n%b\r\n%s\n' "$1" "$3" "$2"; exit 0
+}
+fail() { out "400 Bad Request" "{\"error\":\"$1\"}"; }
+now() { date +%s; }   # wall clock: 1970 until the time server answers after a restart
+up() { cut -d. -f1 /proc/uptime; }   # seconds since start: steady while the wall clock jumps
+
+# ---------- session ----------
+# Nonces and 12 h sessions live in memory and count in uptime, so the clock jump after a restart can't expire them.
+# "Keep me signed in" sessions live on the card and need the wall clock; before it is set they stay in memory.
+# The last 8 nonces stay valid: each refused request hands out one, and after a restart the page sends several at once,
+# so keeping only the newest made the right password fail 2 or 3 times (13/12/2026).
+new_nonce() {
+  n=$(rnd); t=$(up)
+  { [ -f $RUN/nonce ] && while read k e; do case $e in ''|*[!0-9]*) continue ;; esac; [ "$e" -gt "$t" ] && echo "$k $e"; done < $RUN/nonce; echo "$n $((t + 300))"; } | tail -n 8 > $RUN/nonce.new
+  mv $RUN/nonce.new $RUN/nonce; echo "$n"
+}
+proof_ok() { # $1 proof = md5(HA1:nonce) for one valid nonce; that nonce is burned
+  [ -f $RUN/nonce ] && [ -n "$1" ] || return 1
+  t=$(up); h=$(get HA1); hit=
+  while read k e; do
+    case $e in ''|*[!0-9]*) continue ;; esac
+    [ "$e" -gt "$t" ] && [ -z "$hit" ] && [ "$1" = "$(md5 "$h:$k")" ] && hit=$k
+  done < $RUN/nonce
+  [ -n "$hit" ] || return 1
+  grep -v "^$hit " $RUN/nonce > $RUN/nonce.new; mv $RUN/nonce.new $RUN/nonce
+}
+valid_in() { # $1 file, $2 clock now: the token's expiry is ahead
+  [ -f "$1" ] || return 1
+  exp=$(sed -n "s/^$tok //p" "$1" | head -n 1)
+  [ -n "$exp" ] && [ "$exp" -gt "$2" ]
+}
+session() { # xf: HTTPS, xfh: plain HTTP. Both may come, one of them old: any valid one will do
+  u=$(up); o=$IFS; IFS=';'; set -f; set -- $HTTP_COOKIE; set +f; IFS=$o
+  for c; do
+    c=${c# }; case $c in xf=*|xfh=*) tok=${c#*=} ;; *) continue ;; esac
+    case $tok in *[!0-9a-f]*) continue ;; esac; [ ${#tok} = 32 ] || continue
+    valid_in $RUN/sessions "$u" || valid_in $XF/sessions "$(now)" && return 0
+  done
+  return 1
+}
+start_session() {
+  tok=$(rnd); [ ${#tok} = 32 ] || out "500 Internal Server Error" "{\"error\":\"random\"}"
+  if [ "$(field keep)" = 1 ] && [ "$(now)" -gt 1600000000 ]; then f=$XF/sessions; t=$(now); life=2592000; age="; Max-Age=2592000"
+  else f=$RUN/sessions; t=$(up); life=43200; age=; fi
+  { [ -f $f ] && while read k e; do case $e in ''|*[!0-9]*) continue ;; esac; [ "$e" -gt "$t" ] && echo "$k $e"; done < $f; echo "$tok $((t + life))"; } | tail -n 8 > $f.new
+  mv $f.new $f; chmod 600 $f
+  # over plain HTTP the cookie needs another name: a browser refuses to replace a Secure one left by an earlier HTTPS visit
+  if [ "$(field https)" = 0 ]; then c=xfh sec=; else c=xf sec=" Secure;"; fi
+  COOKIE="Set-Cookie: $c=$tok; Path=/$age; HttpOnly;$sec SameSite=Strict\r\n"
+}
+deny() { sleep 1; out "401 Unauthorized" "{\"auth\":false,\"setup\":$( [ -n "$(get HA1)" ] && echo false || echo true ),\"nonce\":\"$(new_nonce)\"$1}"; }
+
+# ---------- request ----------
+ACT=${QUERY_STRING%%&*}
+case "$ACT" in state|nonce|scan|log|login|setup|logout|set|time|password|action|update|recs|rec|ptz|center|front|cert) ;; *) fail "unknown" ;; esac
+if [ "$REQUEST_METHOD" = POST ]; then
+  # busybox httpd passes no custom header: a form on another site cannot send this content type without the browser asking first
+  [ "$CONTENT_TYPE" = application/x-mijia360 ] || fail "forbidden"
+  case "$CONTENT_LENGTH" in ''|*[!0-9]*) fail "length" ;; esac
+  if [ "$ACT" != update ]; then   # the package is read only after the session check
+    [ "$CONTENT_LENGTH" -le 4096 ] || fail "length"
+    BODY=$(dd bs=1 count="$CONTENT_LENGTH" 2>/dev/null)
+  fi
+fi
+field() { printf '%s\n' "$BODY" | sed -n "s/^$1=//p" | head -n 1; }
+ok() { printf '%s' "$1" | grep -Eq "$2"; }
+
+# ---------- state ----------
+state_json() {
+  set -- $(cat /proc/uptime); up=${1%%.*}
+  ip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+  ssid=$(iwconfig wlan0 2>/dev/null | sed -n 's/.*ESSID:"\([^"]*\)".*/\1/p')
+  sig=$(sed -n 's/^ *wlan0: *[0-9]* *\([0-9]*\).*/\1/p' /proc/net/wireless 2>/dev/null)
+  # the card's line in df (the camera's df takes no path); a long device name can wrap it, so skip to the first number
+  set -- $(df -k 2>/dev/null | grep " ${XF%/*}\$" | tail -n 1)
+  while [ $# -gt 0 ]; do case $1 in *[!0-9]*) shift ;; *) break ;; esac; done
+  case "$1$2" in ''|*[!0-9]*) set -- 0 0 ;; esac   # never a word in the JSON: it broke the page on a new card
+  c_total=$1 c_used=$2
+  video=false; grep -q '00000000:022A 00000000:0000 0A' /proc/net/tcp && video=true   # our video listens on port 554
+  # what never changes while the camera runs, read once per boot
+  [ -s $RUN/static ] || printf '%s\n%s\n%s\n' "$(je "$(uname -r)")" "$(je "$(strings /dev/mtdblock5 2>/dev/null | sed -n 's/^model=//p' | head -n 1)")" "$(je "$(sed -n 's/^XIAOMI_VERSION=//p' /mnt/data/os-release 2>/dev/null)")" > $RUN/static
+  { read kern; read model; read stock; } < $RUN/static
+  [ -s $RUN/pos ] || $XF/bin/motor pos > $RUN/pos 2>/dev/null; read pos < $RUN/pos
+  # memory used without the caches
+  while read k v rest; do case $k in MemTotal:) mt=$v ;; MemFree:) mf=$v ;; Buffers:) mb=$v ;; Cached:) mc=$v ;; esac; done < /proc/meminfo
+  mu=$(( ${mt:-0} - ${mf:-0} - ${mb:-0} - ${mc:-0} ))
+  set -- x "$c_total" "$c_used"
+  printf '{"auth":true,"version":"0.1.9","user":"%s","name":"%s","video":%s,"ir":"%s","led":"%s","ip":"%s","ssid":"%s","signal":"%s","time":"%s","uptime":%s,"card_total":%s,"card_used":%s,"kernel":"%s","mem_total":%s,"mem_used":%s,"md_last":"%s","ssh_pass":%s,"model":"%s","stock":"%s","ptz":"%s","calib":%s,"cfg":{' \
+    "$(je "$(get USER)")" "$(je "$(get HOSTNAME)")" $video "$(echo r daynight > /proc/isp328/command 2>/dev/null; grep -q NIGHT /proc/isp328/command 2>/dev/null && echo night || echo day)" "$( [ "$(cat /sys/class/leds/BLUE/brightness 2>/dev/null)" -gt 0 ] 2>/dev/null && echo blue || { [ "$(cat /sys/class/leds/RED/brightness 2>/dev/null)" -gt 0 ] 2>/dev/null && echo orange || echo off; } )" "$ip" "$(je "$ssid")" "${sig:-}" \
+    "$(TZ=UTC0 date '+%Y-%m-%d %H:%M')" "${up:-0}" "${2:-0}" "${3:-0}" "$kern" "${mt:-0}" "$mu" "$(cat $RUN/md_last 2>/dev/null)" "$( [ -n "$(get SSH_HASH)" ] && echo true || echo false )" \
+    "$model" "$stock" "$pos" false
+  # config.txt read once with the shell's own read: a sed per key made every save take about 2 s on the camera
+  first=1; seen=" "; cr=$(printf '\r')
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%"$cr"}; k=${line%%=*}; v=${line#*=}
+    case " $CFG_KEYS " in *" $k "*) ;; *) continue ;; esac
+    case "$seen" in *" $k "*) continue ;; esac   # the first one wins, as in get
+    seen="$seen$k "; [ -n "$v" ] || continue
+    case "$v" in *[\\\"]*|*[[:cntrl:]]*) v=$(je "$v") ;; esac
+    [ $first = 1 ] || printf ','; first=0
+    printf '"%s":"%s"' $k "$v"
+  done < "$CONF"
+  for k in BRIGHTNESS CONTRAST SATURATION SHARPNESS; do   # not saved yet: the chip's current value
+    case "$seen" in *" $k "*) continue ;; esac
+    r=$(cat /proc/isp/filter/$(echo $k | tr A-Z a-z) 2>/dev/null) && [ -n "$r" ] || continue
+    [ $first = 1 ] || printf ','; first=0
+    printf '"%s":"%d"' $k "$r"
+  done
+  printf '}}'
+}
+CFG_KEYS="HMAX VMAX IR_MODE LED_MODE BRIGHTNESS CONTRAST SATURATION SHARPNESS MIRROR FLIP TZ NTP HOSTNAME SSH HTTPS NET_MODE NET_IP NET_MASK NET_GW NET_DNS PROXY MD MD_LEVEL MD_URL MD_HA REC REC_FROM REC_TO REC_DAYS REC_FREE OSD"
+# shortcut: the microphone is refused until start.sh applies it
+
+# ---------- validation of one setting ----------
+valid() { # valid KEY VALUE
+  case "$1" in
+    IR_MODE) ok "$2" '^(auto|on|off)$' ;;
+    LED_MODE) ok "$2" '^(auto|blue|orange|off)$' ;;
+    BRIGHTNESS|CONTRAST|SATURATION|SHARPNESS) ok "$2" '^[0-9]{1,3}$' && [ "$2" -le 255 ] ;;   # /proc/isp328 range, 128 is the stock middle
+    MIRROR|FLIP|OSD) ok "$2" '^[01]$' ;;
+    TZ) ok "$2" '^[A-Za-z0-9<>+:,./-]{1,40}$' ;;
+    NTP) [ -z "$2" ] || ok "$2" '^[A-Za-z0-9.-]{1,64}$' ;;
+    HOSTNAME) ok "$2" '^[A-Za-z0-9-]{1,32}$' ;;
+    # Wi-Fi goes to the camera's own nvram (where the stock wifi_start.sh reads it), never to the card
+    WIFI_SSID) ok "$2" '^[^"\\]{1,32}$' && ! printf '%s' "$2" | grep -q '[[:cntrl:]]' ;;
+    WIFI_PASS) ok "$2" '^[^"\\]{8,63}$' && ! printf '%s' "$2" | grep -q '[[:cntrl:]]' ;;
+    NET_MODE) ok "$2" '^(dhcp|manual)$' ;;
+    NET_IP|NET_MASK) ip4 "$2" ;;
+    NET_GW|NET_DNS) [ -z "$2" ] || ip4 "$2" ;;
+    MD) ok "$2" '^[01]$' ;;
+    MD_LEVEL) ok "$2" '^(high|medium|low)$' ;;
+    MD_LANG) ok "$2" '^(pt|en)$' ;;
+    MD_URL) [ -z "$2" ] || ok "$2" '^http://[A-Za-z0-9.-]{1,64}(:[0-9]{1,5})?/[A-Za-z0-9_-]{1,64}$' ;;   # ntfy topic over plain HTTP: the camera has no HTTPS
+    MD_HA) [ -z "$2" ] || ok "$2" '^http://[A-Za-z0-9.-]{1,64}(:[0-9]{1,5})?/api/webhook/[A-Za-z0-9_-]{1,80}$' ;;
+    REC) ok "$2" '^(off|always|schedule|motion)$' ;;
+    REC_DAYS) ok "$2" '^(0|1|3|7|14|30)$' ;;
+    REC_FREE) ok "$2" '^(5|10|20|30)$' ;;
+    REC_FROM|REC_TO) ok "$2" '^([0-9]|1[0-9]|2[0-3])$' ;;
+    PROXY) [ -z "$2" ] || ok "$2" '^(https?://)?[A-Za-z0-9.-]{1,64}:[0-9]{1,5}$' ;;
+    SSH|HTTPS) ok "$2" '^[01]$' ;;
+    SSH_HASH) ok "$2" '^\$1\$[./0-9A-Za-z]{1,8}\$[./0-9A-Za-z]{22}$' ;;   # MD5 crypt made by the page
+    *) return 1 ;;
+  esac
+}
+ip4() { ok "$1" '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1; for o in $(echo "$1" | tr . ' '); do [ "$o" -le 255 ] || return 1; done; }
+apply_image() { [ -x $XF/start.sh ] && $XF/start.sh image >/dev/null 2>&1; }
+
+# ---------- actions ----------
+case "$ACT" in
+  state) session || deny; out "200 OK" "$(state_json)" ;;
+  setup)
+    [ -z "$(get HA1)" ] || deny
+    u=$(field user); h=$(field ha1)
+    ok "$u" '^[A-Za-z0-9._-]{1,32}$' && ok "$h" '^[0-9a-f]{32}$' || fail "Invalid value."
+    put HTTPS "$( [ "$(field https)" = 0 ] && echo 0 || echo 1)"; put USER "$u"; put HA1 "$h"
+    $XF/start.sh video >/dev/null 2>&1 &
+    start_session; out "200 OK" '{"ok":true}' "$COOKIE" ;;
+  login)
+    u=$(field user); p=$(field proof)
+    [ "$u" = "$(get USER)" ] && [ -n "$(get HA1)" ] && proof_ok "$p" || deny
+    start_session; out "200 OK" '{"ok":true}' "$COOKIE" ;;
+  logout)
+    session && for f in $RUN/sessions $XF/sessions; do [ -f $f ] && sed -i "/^$tok /d" $f; done
+    out "200 OK" '{"ok":true}' "Set-Cookie: xf=; Path=/; Max-Age=0\r\nSet-Cookie: xfh=; Path=/; Max-Age=0\r\n" ;;
+esac
+
+session || deny
+case "$ACT" in
+  nonce) out "200 OK" "{\"nonce\":\"$(new_nonce)\"}" ;;
+  set)
+    keys=$(printf '%s\n' "$BODY" | sed -n 's/^\([A-Z_]*\)=.*/\1/p' | tr '\n' ' ')   # one line: the case tests below look for " KEY "
+    [ -n "$keys" ] || fail "Invalid value."
+    for k in $keys; do valid "$k" "$(field $k)" || fail "Invalid value."; done
+    video=; image=
+    for k in $keys; do
+      case $k in WIFI_SSID|WIFI_PASS) continue ;; esac
+      put "$k" "$(field $k)"
+      [ $k = HOSTNAME ] && hostname "$(field HOSTNAME)"
+      case $k in LOW|MIC) video=1 ;; BRIGHTNESS|CONTRAST|SATURATION|SHARPNESS|MIRROR|FLIP) image=1 ;; esac
+    done
+    [ -n "$image" ] && apply_image
+    case " $keys " in *" WIFI_SSID "*)
+      [ -n "$(field WIFI_PASS)" ] || fail "Invalid value."
+      nvram set "miio_ssid=$(field WIFI_SSID)" set "miio_passwd=$(field WIFI_PASS)" set miio_key_mgmt=WPA >/dev/null && nvram commit >/dev/null || fail "Invalid value." ;; esac
+    case " $keys " in *" IR_MODE "*) $XF/start.sh ir >/dev/null 2>&1 ;; esac
+    case " $keys " in *" LED_MODE "*) $XF/start.sh led >/dev/null 2>&1 ;; esac
+    # the stock video app draws the date when the nvram says watermark=on, read only at its start: the page restarts
+    case " $keys " in *" OSD "*) nvram set watermark=$( [ "$(field OSD)" = 1 ] && echo on || echo off ) >/dev/null && nvram commit >/dev/null ;; esac
+    case " $keys " in *" TZ "*|*" NTP "*) $XF/start.sh clock >/dev/null 2>&1 & ;; esac   # in the background: the answer came only after it
+    case " $keys " in *" SSH "*|*" SSH_HASH "*) $XF/start.sh ssh >/dev/null 2>&1 ;; esac
+    case " $keys " in *" MD "*|*" REC "*) $XF/start.sh motion >/dev/null 2>&1 ;; esac
+    [ -n "$video" ] && $XF/start.sh video >/dev/null 2>&1 &
+    out "200 OK" "$(state_json)" ;;
+  time)
+    v=$(field local); ok "$v" '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$' || fail "Invalid value."
+    TZ=UTC0 date -s "$v" >/dev/null 2>&1 || fail "Invalid value."
+    out "200 OK" "$(state_json)" ;;
+  password)
+    u=$(field user); h=$(field ha1); p=$(field proof)
+    proof_ok "$p" || out "403 Forbidden" '{"error":"Wrong user or password."}'
+    ok "$u" '^[A-Za-z0-9._-]{1,32}$' && ok "$h" '^[0-9a-f]{32}$' || fail "Invalid value."
+    put USER "$u"; put HA1 "$h"
+    $XF/start.sh video >/dev/null 2>&1 &
+    out "200 OK" '{"ok":true}' ;;
+  update)
+    # package from the page: only mijia360/..., never config or anything outside the card folder
+    [ "$CONTENT_LENGTH" -le 4194304 ] || fail "Invalid package."
+    f=$RUN/update.tar; cat > $f
+    [ "$(wc -c < $f)" -eq "$CONTENT_LENGTH" ] || { rm -f $f; fail "Invalid package."; }
+    list=$(tar -tf $f 2>/dev/null) || { rm -f $f; fail "Invalid package."; }
+    printf '%s\n' "$list" | grep -q '^mijia360/www/app.js$' || { rm -f $f; fail "Invalid package."; }
+    if printf '%s\n' "$list" | grep -v -E '^mijia360/[A-Za-z0-9._/-]*$' | grep -q . ||
+       printf '%s\n' "$list" | grep -q -E '(^|/)\.\.(/|$)|config\.txt|wifi\.txt'; then rm -f $f; fail "Invalid package."; fi
+    tar -xf $f -C "$(dirname "$XF")" && sync; rm -f $f
+    ( sleep 2; sync; reboot ) >/dev/null 2>&1 &
+    out "200 OK" '{"ok":true}' ;;
+  action)
+    case "$(field do)" in
+      video) $XF/start.sh video >/dev/null 2>&1 & out "200 OK" '{"ok":true}' ;;
+      reboot) ( sleep 2; sync; reboot ) >/dev/null 2>&1 & out "200 OK" '{"ok":true}' ;;
+      mdtest) sh $XF/md.sh test && out "200 OK" '{"ok":true}' || fail "The notice did not go out." ;;
+      *) fail "Invalid value." ;;
+    esac ;;
+  scan)
+    # one line per cell: C, then E <name> and Q <got> <max> in any order
+    list=$(iwlist wlan0 scan 2>/dev/null | sed -n 's/.* Cell .*/C/p; s/.*Quality[=:]\([0-9]*\)\/\([0-9]*\).*/Q \1 \2/p; s/.*ESSID:"\(.*\)"/E \1/p'; echo C)
+    printf 'Status: 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"nets":['
+    printf '%s\n' "$list" | { first=1; name=; q=0
+      while read tag rest; do
+        case $tag in
+          E) name=$rest ;;
+          Q) set -- $rest; [ "${2:-0}" -gt 0 ] && q=$(($1 * 100 / $2)) ;;
+          C) if [ -n "$name" ]; then [ $first = 1 ] || printf ','; first=0; printf '{"ssid":"%s","signal":%s}' "$(je "$name")" "$q"; fi; name=; q=0 ;;
+        esac
+      done; }
+    printf ']}\n'; exit 0 ;;
+  recs) # the pieces on the card, newest first (rec.sh); free is in KB
+    d=${XF%/*}/recordings
+    set -- $(df -k "${XF%/*}" 2>/dev/null | tail -n 1)
+    printf 'Status: 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"free":%s,"recs":[' "${4:-0}"
+    # sizes from one ls -l: the camera's wc -c reads the whole file, and 300 MB of pieces froze it (13/12/2026)
+    ls -l "$d" 2>/dev/null | sed -n 's/^[^ ]* *[0-9]* *[^ ]* *[^ ]* *\([0-9]*\) .* \([0-9_-]\{19\}\.mp4\)$/\2 \1/p' | sort -r | head -n 300 | { first=1
+      while read f s; do [ $first = 1 ] || printf ','; first=0; printf '{"n":"%s","s":%s}' "$f" "$s"; done; }
+    printf ']}\n'; exit 0 ;;
+  cert) # the page's HTTPS certificate (public part only), to install on a device and drop the "Not secure" warning
+    c=/mnt/data/mijia360/tls.crt; [ -f "$c" ] || fail "Invalid value."
+    set -- $(ls -l "$c")
+    printf 'Status: 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Length: %s\r\nContent-Disposition: attachment; filename="mijia360-free.crt"\r\nCache-Control: no-store\r\n\r\n' "$5"
+    cat "$c"; exit 0 ;;
+  rec) # one piece, to download or play; the name is checked so nothing outside the folder is read
+    f=${QUERY_STRING#rec&f=}; d=${XF%/*}/recordings
+    ok "$f" '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.mp4$' && [ -f "$d/$f" ] || fail "Invalid value."
+    set -- $(ls -l "$d/$f")   # the size without reading the file (field 5)
+    printf 'Status: 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: %s\r\nContent-Disposition: attachment; filename="%s"\r\nCache-Control: no-store\r\n\r\n' "$5" "$f"
+    cat "$d/$f"; exit 0 ;;
+  ptz) # move the head: axis h (base, 0-60, counted by start.sh) or v (lens, 0-15), steps -99..99; the driver blocks about 180 ms per step
+    # the stock app calibrates at every boot, so the driver knows the position and stops at both ends: no calibration here
+    e=$(field axis); n=$(field steps)
+    ok "$e" '^[hv]$' && ok "$n" '^-?[0-9]{1,2}$' || fail "Invalid value."
+    antes=$($XF/bin/motor pos) || fail "The motor did not answer."
+    if [ "$e" = h ]; then a=$(cat $RUN/hpos 2>/dev/null); $XF/start.sh pan "$n" || fail "The motor did not answer."; [ "$a" != "$(cat $RUN/hpos)" ] || antes=end
+    else [ "$n" = 0 ] || $XF/bin/motor "$e" "$n" >/dev/null 2>&1 || fail "The motor did not answer."; fi
+    depois=$($XF/bin/motor pos); echo "$depois" > $RUN/pos
+    [ "$antes" = end ] && antes=$depois
+    out "200 OK" "{\"ok\":true,\"pos\":\"$depois\",\"end\":$( [ "$antes" = "$depois" ] && echo true || echo false )}" ;;
+  center) $XF/start.sh center >/dev/null 2>&1 || fail "The motor did not answer."; $XF/bin/motor pos > $RUN/pos; out "200 OK" "$(state_json)" ;;
+  front) # the head as it is now becomes the front for Center and for the boot
+    p=$(cat $RUN/hpos 2>/dev/null); ok "$p" '^[0-9]{1,2}$' && [ "$p" -le 60 ] || fail "Invalid value."
+    put CENTER "$p"; out "200 OK" "{\"ok\":true}" ;;
+  log) out "200 OK" "{\"log\":\"$(tail -n 80 $RUN/log 2>/dev/null | sed 's/\\/\\\\/g; s/"/\\"/g; s/[[:cntrl:]]//g' | sed ':a;N;$!ba;s/\n/\\n/g')\"}" ;;
+esac

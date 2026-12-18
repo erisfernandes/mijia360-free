@@ -1,0 +1,23 @@
+#!/bin/sh
+# mijia360-free: starts our software from the card at every boot.
+# Installed by install.sh in /mnt/data/imi/imi_init/ (kept across restarts).
+# Follows the imi_init S?? convention (start/stop). Never breaks the boot:
+# if the card is not ready it waits a little and, if it is missing, just exits.
+case "$1" in
+  start)
+    n=0
+    while [ $n -lt 15 ]; do
+      for d in /mnt/media/mmcblk0 /mnt/media/mmcblk0p1 /mnt/media/mmc /mnt/media/sd; do
+        if [ -f "$d/mijia360/start.sh" ]; then
+          ( sh "$d/mijia360/start.sh" all >/dev/null 2>&1 & )
+          exit 0
+        fi
+      done
+      n=$((n + 1)); sleep 1
+    done
+    ;;
+  stop)
+    for p in $(pidof httpd tlsd video sink camwatch dropbearmulti 2>/dev/null); do kill "$p" 2>/dev/null; done
+    ;;
+esac
+exit 0

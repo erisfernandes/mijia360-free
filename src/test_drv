@@ -1,0 +1,9 @@
+#!/bin/sh
+# mijia360-free: ponto de entrada pelo cartao. Na partida normal, o vg_boot.sh da Xiaomi extrai o
+# manufacture.bin e roda este test_drv (sem gravar nada na camera). So sobe o nosso start.sh do cartao.
+for d in /mnt/media/mmcblk0p1 /mnt/media/mmcblk0 /mnt/media/mmc /mnt/media/sd; do
+  if [ -f "$d/mijia360/start.sh" ]; then
+    ( sh "$d/mijia360/start.sh" all >/dev/null 2>&1 & )
+    exit 0
+  fi
+done

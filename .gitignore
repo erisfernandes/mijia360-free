@@ -1,0 +1,5 @@
+dist/
+backup/
+firmware/
+*.img
+__pycache__/

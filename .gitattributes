@@ -1,0 +1,7 @@
+# the camera runs these files: Windows line endings (CRLF) would break the shell scripts
+* text=auto eol=lf
+*.img binary
+*.bin binary
+*.zip binary
+*.png binary
+*.ko binary
